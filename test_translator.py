@@ -1,9 +1,17 @@
 """Demo tests. Run: python3 test_translator.py"""
-import json, sys, tempfile
+import io, json, sys, tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
+from schema_mode import (
+    LLMAdapter,
+    generate_schema_spec,
+    generate_seasons_spec,
+    validate_schema_spec,
+    validate_seasons_spec,
+)
 from shard_memory import ShardMemory
-from translator import translate, render, detect_intents
+from translator import translate, render, detect_intents, main
 
 PASS = []
 def check(name, cond):
@@ -67,5 +75,90 @@ check("deterministic", render(translate("make the water watery, pellets sink, fi
 # Project inference needs evidence, not a brush
 m = fresh(); translate("swarm everything very hard", m)
 check("weak evidence stays unnamed", translate("swarm it again", m)["project"] == "unnamed project")
+
+# --- Schema mode (deterministic stdlib core) ---
+prod = generate_schema_spec(
+    "Store products with name, price, optional description, and stock status, requires API key"
+)
+check("schema valid", prod["validation"]["valid"] is True)
+check("schema auth detected", prod["auth"]["required"] is True and prod["auth"]["header"] == "X-API-Key")
+ent = prod["entities"][0]
+fields_by_name = {f["name"]: f for f in ent["fields"]}
+check("schema entity slug", ent["slug"] == "products")
+check("schema types inferred", fields_by_name["name"]["type"] == "string"
+      and fields_by_name["price"]["type"] == "number"
+      and fields_by_name["stock-status"]["type"] == "boolean")
+check("schema optional field", "description" not in ent["required"] and "name" in ent["required"])
+check("schema crud routes", [r["operation"] for r in ent["crud_routes"]] == ["list", "create", "read", "update", "delete"])
+check("schema route auth", all(r["auth_required"] for r in ent["crud_routes"]))
+
+js = generate_schema_spec("User profiles with name, email, age, and preferences", schema_format="json-schema")
+check("json-schema format valid", js["validation"]["valid"] is True and js["schema"]["$schema"].endswith("2020-12/schema"))
+check("json-schema email format", js["schema"]["properties"]["email"].get("format") == "email"
+      and js["schema"]["properties"]["age"]["type"] == "integer"
+      and js["schema"]["properties"]["preferences"]["type"] == "object")
+
+bad_ok, bad_errs = validate_schema_spec({"entities": [{"slug": "BAD SLUG", "fields": [{"name": "x", "type": "bogus"}], "required": ["missing"], "crud_routes": []}]})
+check("schema validator rejects invalid", not bad_ok and len(bad_errs) >= 3)
+
+# --- NouGenSeasons target ---
+xmas = generate_seasons_spec("Christmas theme 14 days before and 2 days after for 2026")
+check("seasons valid", xmas["validation"]["valid"] is True)
+check("seasons holiday id + rule", xmas["holiday"]["id"] == "christmas" and xmas["holiday"]["rule"] == {"kind": "fixed", "month": 12, "day": 25})
+check("seasons window parsed", xmas["window"] == {"lead_days": 14, "tail_days": 2})
+check("seasons css tokens", all(k.startswith("--") for k in xmas["tokens"]) and "--season-accent" in xmas["tokens"])
+check("seasons pack path", xmas["pack_path"] == "themes/christmas/2026/pack.json")
+bad_s_ok, _ = validate_seasons_spec({"holiday": {"id": "Bad", "rule": {"kind": "nope"}}, "window": {"lead_days": -1, "tail_days": 0}, "tokens": {"bg": "#000"}})
+check("seasons validator rejects invalid", not bad_s_ok)
+
+# --- Optional LLM adapter: discover -> probe -> generate, no hardcoded models ---
+calls = []
+def mock_openai_ok(method, url, headers, payload, timeout):
+    calls.append((method, url, payload))
+    if url.endswith("/models"):
+        return {"data": [{"id": "discovered-model-a"}, {"id": "discovered-model-b"}]}
+    if payload["messages"][0]["content"].startswith("Reply with OK"):
+        return {"choices": [{"message": {"content": "OK"}}]}
+    refined = generate_schema_spec("Store books with title, rating, published date")
+    return {"choices": [{"message": {"content": json.dumps(refined)}}]}
+
+adapter = LLMAdapter(base_url="http://localhost:11434/v1", request_fn=mock_openai_ok)
+base = generate_schema_spec("Store books with title")
+enhanced, meta = adapter.enhance_spec("Store books with title, rating, published date", base, target="schema")
+check("llm lists then probes then generates",
+      len(calls) == 3
+      and calls[0][0] == "GET" and calls[0][1].endswith("/models")
+      and calls[1][0] == "POST" and calls[1][2]["model"] == "discovered-model-a"
+      and calls[2][0] == "POST" and calls[2][2]["model"] == "discovered-model-a")
+check("llm metadata recorded", meta["used"] is True and meta["probed"] is True and meta["model"] == "discovered-model-a")
+check("llm source tagged", enhanced["source"] == "llm:discovered-model-a")
+
+# Probe failure falls back to deterministic spec without calling generate
+probe_calls = []
+def mock_probe_fail(method, url, headers, payload, timeout):
+    probe_calls.append(url)
+    if url.endswith("/models"):
+        return {"data": [{"id": "configured-model"}]}
+    raise RuntimeError("model unavailable")
+
+adapter_fail = LLMAdapter(base_url="http://localhost:11434/v1", model="configured-model", request_fn=mock_probe_fail)
+fallback_spec, fail_meta = adapter_fail.enhance_spec("Store books with title", base, target="schema")
+check("llm probe failure falls back cleanly",
+      len(probe_calls) == 2 and fail_meta["used"] is False and fail_meta["probed"] is False and fallback_spec is base)
+
+# CLI smoke checks for --schema and --target seasons
+mem_path = Path(tempfile.mkdtemp()) / "cli_shards.jsonl"
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc1 = main(["--memory", str(mem_path), "--schema", "Manage tasks with title, due date, and completion status"])
+cli_schema = json.loads(buf.getvalue())
+check("cli --schema works", rc1 == 0 and cli_schema["validation"]["valid"] is True and cli_schema["entities"][0]["slug"] == "tasks")
+
+buf2 = io.StringIO()
+with redirect_stdout(buf2):
+    rc2 = main(["--memory", str(mem_path), "--target", "seasons", "Halloween theme"])
+cli_seasons = json.loads(buf2.getvalue())
+check("cli --target seasons works", rc2 == 0 and cli_seasons["holiday"]["id"] == "halloween" and cli_seasons["validation"]["valid"] is True)
+check("cli schema+seasons saved to memory", len(ShardMemory(mem_path)) == 2)
 
 print(f"{len(PASS)}/{len(PASS)} pass")

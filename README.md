@@ -21,10 +21,21 @@ That gives you the short version. Drop `--screen` for the full spec:
 ```bash
 python3 translator.py --file inputs/roll.txt --project "the knight game"
 python3 translator.py "make the water watery and swarm it"
+python3 translator.py --schema "Store products with name, price, description, and stock status"
+python3 translator.py --schema --schema-format json-schema "User profiles with name, email, age"
+python3 translator.py --target seasons "Christmas theme 14 days before and 2 days after"
 python3 translator.py --recall     # everything it remembers
 python3 translator.py --verify     # check nobody edited the memory
 python3 test_translator.py
 ```
+
+## Schema mode and NouGenSeasons target
+
+`--schema` (or `--target schema`) turns plain English into a validated API schema with entities, typed fields, required lists, JSON Schema definitions, and REST CRUD routes (including optional `X-API-Key` auth when requested). Add `--schema-format json-schema` for a standalone Draft 2020-12 JSON Schema object.
+
+`--target seasons` emits a validated theme-pack spec for [NouGenSeasons](https://github.com/Who-Visions/NouGenSeasons) with a holiday id, calendar rule, lead/tail window, CSS custom property tokens, reduced-motion asset settings, and off-switch metadata.
+
+Both modes run deterministically with the Python standard library first. Passing `--llm` enables an optional stdlib HTTP adapter that reads its endpoint and credentials from environment variables (`NOUGEN_LLM_BASE_URL`, `NOUGEN_LLM_API_KEY`, optional `NOUGEN_LLM_MODEL`, optional `NOUGEN_LLM_PROVIDER=openai|gemini`), lists available models first, probes the selected model before calling it, validates the response, and falls back to the deterministic output if anything fails. No model names or API keys are hardcoded.
 
 ## The dodge roll
 
@@ -83,12 +94,13 @@ The translator points there itself, at the end of a full spec and after `--recal
 
 ## What's in here
 
-- `translator.py` — the translator, the build numbers, and the views (`--screen`, `--compact`, `--json`, full spec)
+- `translator.py` — the translator, the build numbers, and the views (`--screen`, `--compact`, `--json`, `--schema`, `--target seasons`, full spec)
+- `schema_mode.py` — deterministic plain-English-to-schema core, NouGenSeasons theme-pack emitter, validator, and optional discovery-first LLM adapter
 - `vocabulary.py` — the game-dev dictionary, constraints, and acceptance tests
 - `shard_memory.py` — the demo's hash-chained memory file
 - `native/universal_llm.py` — the checks the translator runs on every prompt, copied from NouGen's internal module as they ran. The rest of that module handles private routing and accounting, so it stayed home.
 - `inputs/` — the exact words from the video
-- `test_translator.py` — 20 checks, no framework needed
+- `test_translator.py` — unit tests, no framework needed
 
 The video's renderer isn't in here. This repo is the translator.
 

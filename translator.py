@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "native"))
 import universal_llm as u  # the checks in native/, as they ran in the video
 
+from schema_mode import LLMAdapter, generate_schema_spec, generate_seasons_spec
 from shard_memory import ShardMemory
 from vocabulary import GATE_INPUTS, GENERAL, GLOSSARY, INTENTS, PROJECTS, RAGE_SIGNALS
 
@@ -499,6 +500,20 @@ def main(argv=None) -> int:
                         help="a few large human lines for a viewer")
     parser.add_argument("--no-remember", action="store_true",
                         help="translate without writing memory")
+    parser.add_argument("--schema", action="store_true",
+                        help="schema mode: plain English to validated API or JSON Schema")
+    parser.add_argument("--schema-format", choices=("api", "json-schema"), default="api",
+                        help="output format for schema mode (default: api)")
+    parser.add_argument("--target", choices=("prompt", "schema", "seasons"), default="prompt",
+                        help="output target: prompt, schema, or seasons (NouGenSeasons theme pack)")
+    parser.add_argument("--llm", action="store_true",
+                        help="enable optional LLM adapter in schema/seasons mode (lists and probes models first)")
+    parser.add_argument("--llm-model",
+                        help="optional model name for --llm (otherwise selected from endpoint discovery)")
+    parser.add_argument("--llm-url",
+                        help="optional base URL for --llm (otherwise NOUGEN_LLM_BASE_URL)")
+    parser.add_argument("--llm-provider", choices=("openai", "gemini"), default=None,
+                        help="optional API provider format for --llm (openai or gemini)")
     args = parser.parse_args(argv)
 
     memory = ShardMemory(args.memory)
@@ -526,6 +541,34 @@ def main(argv=None) -> int:
     if not raw:
         parser.print_usage(sys.stderr)
         return 2
+
+    target = "schema" if args.schema else args.target
+    if target in ("schema", "seasons"):
+        if target == "seasons":
+            spec = generate_seasons_spec(raw, project=args.project)
+        else:
+            spec = generate_schema_spec(raw, schema_format=args.schema_format, project=args.project)
+        if args.llm:
+            adapter = LLMAdapter(
+                base_url=args.llm_url,
+                model=args.llm_model,
+                provider=args.llm_provider,
+            )
+            spec, adapter_meta = adapter.enhance_spec(raw, spec, target=target)
+            spec["llm_adapter"] = adapter_meta
+        if not args.no_remember:
+            proj = spec.get("project") or args.project or "unnamed project"
+            if target == "seasons":
+                summary = (
+                    f"Seasons pack '{spec['holiday']['id']}' "
+                    f"(lead {spec['window']['lead_days']}d, tail {spec['window']['tail_days']}d)."
+                )
+            else:
+                ent_names = ", ".join(e["slug"] for e in spec.get("entities", [])) or proj
+                summary = f"Schema ({spec.get('format', 'api')}) for {ent_names}."
+            memory.remember_if_new("decision", proj, summary)
+        print(json.dumps(spec, indent=2))
+        return 0 if spec.get("validation", {}).get("valid") else 1
 
     result = translate(raw, memory, project=args.project,
                        remember=not args.no_remember)
