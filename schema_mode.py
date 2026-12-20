@@ -13,16 +13,42 @@ back cleanly to the deterministic output on any error.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Iterable, Mapping
 from typing import Any, Callable
+from urllib.parse import parse_qsl
 
 VALID_TYPES = frozenset({"string", "number", "integer", "boolean", "array", "object"})
+FLAT_VALID_TYPES = frozenset({"string", "number", "boolean", "array", "object"})
 VALID_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 NOUGEN_SEASONS_REPO = "https://github.com/Who-Visions/NouGenSeasons"
+
+QUERY_FILTER_OPERATORS: dict[str, str] = {
+    "_gt": "gt",
+    "_lt": "lt",
+    "_gte": "gte",
+    "_lte": "lte",
+    "_contains": "contains",
+    "_startsWith": "startsWith",
+    "_endsWith": "endsWith",
+}
+_ORDERED_FILTER_OPERATORS: tuple[tuple[str, str], ...] = tuple(
+    sorted(QUERY_FILTER_OPERATORS.items(), key=lambda item: -len(item[0]))
+)
+OPERATORS_BY_TYPE: dict[str, tuple[str, ...]] = {
+    "number": ("_gt", "_lt", "_gte", "_lte"),
+    "integer": ("_gt", "_lt", "_gte", "_lte"),
+    "string": ("_contains", "_startsWith", "_endsWith"),
+    "boolean": (),
+}
+_SKIP_FILTER_PARAMS = frozenset({"page", "limit", "id", "sort", "order"})
+_IDENTITY_EXACT = frozenset({"name", "title", "id", "uuid", "guid", "slug", "sku"})
+_IDENTITY_SUFFIXES = ("-name", "-title", "-id")
 
 _AUTH_RE = re.compile(
     r"\b(api\s*key|x-api-key|requires?\s+auth(?:entication)?|authenticated|protected)\b",
@@ -223,34 +249,79 @@ def infer_field_type(field_name: str) -> tuple[str, str | None]:
     return "string", None
 
 
+def is_identity_field(field_name: str) -> bool:
+    """Return True for identity-like fields (name, title, id-like)."""
+    name = slugify(field_name)
+    return name in _IDENTITY_EXACT or name.endswith(_IDENTITY_SUFFIXES)
+
+
 def _split_field_list(raw_fields: str) -> list[dict[str, Any]]:
     cleaned = _AUTH_RE.sub("", raw_fields)
+    cleaned = re.sub(r"\.\s+|\bwhere\s+", ",", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(?:and|or)\b", ",", cleaned, flags=re.IGNORECASE)
     parts = [p.strip(" .;:!?") for p in cleaned.split(",")]
     fields: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    by_name: dict[str, dict[str, Any]] = {}
     for part in parts:
         if not part:
             continue
-        optional = False
+        explicit_optional = False
+        explicit_required = False
+
+        if re.match(r"^(?:a|an|the|their|its)\s+", part, re.IGNORECASE):
+            part = re.sub(r"^(?:a|an|the|their|its)\s+", "", part, flags=re.IGNORECASE).strip()
+
         if re.match(r"^optional\s+", part, re.IGNORECASE):
-            optional = True
+            explicit_optional = True
             part = re.sub(r"^optional\s+", "", part, flags=re.IGNORECASE).strip()
+        elif re.search(r"(?:\(\s*optional\s*\)|\bis\s+optional|\boptional)$", part, re.IGNORECASE):
+            explicit_optional = True
+            part = re.sub(
+                r"\s*(?:\(\s*optional\s*\)|\bis\s+optional|\boptional)$",
+                "",
+                part,
+                flags=re.IGNORECASE,
+            ).strip()
+
+        if re.match(r"^(?:required|must\s+(?:have|include|contain))\s+", part, re.IGNORECASE):
+            explicit_required = True
+            part = re.sub(
+                r"^(?:required|must\s+(?:have|include|contain))\s+",
+                "",
+                part,
+                flags=re.IGNORECASE,
+            ).strip()
+        elif re.search(r"(?:\(\s*required\s*\)|\bis\s+required|\brequired|\bmust\b.*)$", part, re.IGNORECASE):
+            explicit_required = True
+            part = re.sub(
+                r"\s*(?:\(\s*required\s*\)|\bis\s+required|\brequired|\bmust\b.*)$",
+                "",
+                part,
+                flags=re.IGNORECASE,
+            ).strip()
+
         part = re.sub(r"^(?:a|an|the|their|its)\s+", "", part, flags=re.IGNORECASE).strip()
         if not part:
             continue
         fname = slugify(part)
-        if not fname or fname in seen or fname in {"auth", "authentication", "key", "keys"}:
+        if not fname or fname in {"auth", "authentication", "key", "keys"}:
             continue
-        seen.add(fname)
+        if fname in by_name:
+            if explicit_required and not explicit_optional:
+                by_name[fname]["required"] = True
+            elif explicit_optional:
+                by_name[fname]["required"] = False
+            continue
         ftype, ffmt = infer_field_type(fname)
+        required = False if explicit_optional else (explicit_required or is_identity_field(fname))
         entry: dict[str, Any] = {
             "name": fname,
             "type": ftype,
-            "required": not optional,
+            "required": required,
         }
         if ffmt:
             entry["format"] = ffmt
+        by_name[fname] = entry
         fields.append(entry)
     return fields
 
@@ -276,7 +347,7 @@ def _parse_entity_clause(clause: str) -> dict[str, Any]:
     fields = _split_field_list(fields_raw) if fields_raw else [
         {"name": "name", "type": "string", "required": True},
         {"name": "description", "type": "string", "required": False},
-        {"name": "status", "type": "string", "required": True},
+        {"name": "status", "type": "string", "required": False},
     ]
     required = [f["name"] for f in fields if f["required"]]
     return {
@@ -285,6 +356,176 @@ def _parse_entity_clause(clause: str) -> dict[str, Any]:
         "fields": fields,
         "required": required,
     }
+
+
+def build_flat_schema(entity: dict[str, Any]) -> dict[str, str]:
+    """Emit the Claudecode1 flat {field: type} shape with lowercase-hyphen keys."""
+    flat: dict[str, str] = {}
+    for field in entity["fields"]:
+        key = slugify(field["name"])
+        ftype = field["type"]
+        flat[key] = "number" if ftype == "integer" else ftype
+    return flat
+
+
+def validate_flat_schema(schema: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Validate a flat {field: type} schema (or {entity: {field: type}} map)."""
+    errors: list[str] = []
+    if not isinstance(schema, dict) or not schema:
+        return False, ["flat schema must be a non-empty JSON object"]
+    key_re = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+    for key, val in schema.items():
+        if not isinstance(key, str) or not key_re.fullmatch(key):
+            errors.append(f"invalid flat schema key '{key}' (must be lowercase-hyphen)")
+        if isinstance(val, dict):
+            ok, sub_errors = validate_flat_schema(val)
+            if not ok:
+                errors.extend(f"{key}: {err}" for err in sub_errors)
+        elif not isinstance(val, str) or val not in FLAT_VALID_TYPES:
+            errors.append(f"invalid flat schema type for '{key}': '{val}'")
+    return len(errors) == 0, errors
+
+
+def build_query_params(fields: list[dict[str, Any]] | None = None) -> list[str]:
+    """Build list-route query params including typed filter operators per schema field."""
+    params: list[str] = ["page", "limit"]
+    seen: set[str] = set(params)
+    for field in fields or []:
+        fname = field.get("name", "")
+        ftype = field.get("type", "")
+        if not fname or ftype not in OPERATORS_BY_TYPE:
+            continue
+        candidates = [fname] + [f"{fname}{suffix}" for suffix in OPERATORS_BY_TYPE[ftype]]
+        for param in candidates:
+            if param not in seen:
+                seen.add(param)
+                params.append(param)
+    return params
+
+
+def _extract_field_types(schema: Mapping[str, Any]) -> dict[str, str]:
+    """Extract a {field_name: field_type} map from API, entity, JSON Schema, or flat schema."""
+    if not isinstance(schema, Mapping):
+        return {}
+    if schema.get("format") == "flat" and isinstance(schema.get("schema"), Mapping):
+        return _extract_field_types(schema["schema"])
+    if isinstance(schema.get("fields"), list):
+        return {
+            str(f["name"]): str(f["type"])
+            for f in schema["fields"]
+            if isinstance(f, Mapping) and f.get("name") and f.get("type") in VALID_TYPES
+        }
+    if isinstance(schema.get("entities"), list) and schema["entities"]:
+        return _extract_field_types(schema["entities"][0])
+    if isinstance(schema.get("properties"), Mapping):
+        return {
+            str(k): str(v["type"])
+            for k, v in schema["properties"].items()
+            if isinstance(v, Mapping) and v.get("type") in VALID_TYPES
+        }
+    return {
+        str(k): str(v)
+        for k, v in schema.items()
+        if isinstance(k, str) and isinstance(v, str) and v in VALID_TYPES
+    }
+
+
+def _parse_filter_value(raw_value: Any, field_type: str) -> tuple[bool, Any]:
+    if field_type == "integer":
+        if isinstance(raw_value, bool):
+            return False, None
+        if isinstance(raw_value, int):
+            return True, raw_value
+        try:
+            return True, int(str(raw_value).strip())
+        except ValueError:
+            return False, None
+    if field_type == "number":
+        if isinstance(raw_value, bool):
+            return False, None
+        if isinstance(raw_value, (int, float)):
+            return (math.isfinite(raw_value), raw_value)
+        text = str(raw_value).strip()
+        try:
+            num: int | float = int(text) if re.fullmatch(r"[+-]?\d+", text) else float(text)
+        except ValueError:
+            return False, None
+        if not math.isfinite(num):
+            return False, None
+        return True, num
+    if field_type == "boolean":
+        if isinstance(raw_value, bool):
+            return True, raw_value
+        low = str(raw_value).strip().lower()
+        if low == "true":
+            return True, True
+        if low == "false":
+            return True, False
+        return False, None
+    if field_type == "string":
+        return True, str(raw_value)
+    return False, None
+
+
+def build_filter_spec(
+    query_params: str | Mapping[str, Any] | Iterable[tuple[str, Any]],
+    schema: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Turn query params into a typed filter spec validated against schema fields.
+
+    Supports _gt, _lt, _gte, _lte (number/integer), _contains, _startsWith,
+    _endsWith (string, case-insensitive), and exact equality on scalar fields.
+    Unknown fields, invalid operators for a field's type, and unparseable values
+    are ignored.
+    """
+    field_types = _extract_field_types(schema)
+    if not field_types:
+        return {}
+
+    if isinstance(query_params, str):
+        pairs: list[tuple[str, Any]] = parse_qsl(query_params.lstrip("?"), keep_blank_values=False)
+    elif isinstance(query_params, Mapping):
+        pairs = list(query_params.items())
+    else:
+        pairs = list(query_params)
+
+    where: dict[str, Any] = {}
+    for key, raw_value in pairs:
+        if not isinstance(key, str) or key in _SKIP_FILTER_PARAMS:
+            continue
+
+        field = key
+        op = "equals"
+        matched_suffix: str | None = None
+        for suffix, filter_op in _ORDERED_FILTER_OPERATORS:
+            if key.endswith(suffix):
+                field = key[: -len(suffix)]
+                op = filter_op
+                matched_suffix = suffix
+                break
+
+        field_type = field_types.get(field)
+        if not field_type or field_type not in OPERATORS_BY_TYPE:
+            continue
+        if matched_suffix is not None and matched_suffix not in OPERATORS_BY_TYPE[field_type]:
+            continue
+
+        ok, parsed_value = _parse_filter_value(raw_value, field_type)
+        if not ok:
+            continue
+
+        if op == "equals":
+            where[field] = parsed_value
+        else:
+            existing = where.get(field)
+            if not isinstance(existing, dict):
+                existing = {}
+                where[field] = existing
+            existing[op] = parsed_value
+            if field_type == "string" and op in ("contains", "startsWith", "endsWith"):
+                existing["mode"] = "insensitive"
+
+    return where
 
 
 def build_json_schema(entity: dict[str, Any]) -> dict[str, Any]:
@@ -304,14 +545,18 @@ def build_json_schema(entity: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_crud_routes(slug: str, requires_auth: bool = False) -> list[dict[str, Any]]:
+def build_crud_routes(
+    slug: str,
+    requires_auth: bool = False,
+    fields: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     base = f"/api/{slug}"
     return [
         {
             "method": "GET",
             "path": base,
             "operation": "list",
-            "query_params": ["page", "limit"],
+            "query_params": build_query_params(fields),
             "auth_required": requires_auth,
         },
         {
@@ -346,6 +591,9 @@ def validate_schema_spec(spec: dict[str, Any]) -> tuple[bool, list[str]]:
     errors: list[str] = []
     if not isinstance(spec, dict):
         return False, ["spec must be a JSON object"]
+
+    if spec.get("format") == "flat" and isinstance(spec.get("schema"), dict):
+        return validate_flat_schema(spec["schema"])
 
     if "$schema" in spec and "properties" in spec:
         if spec.get("type") != "object":
@@ -428,8 +676,25 @@ def generate_schema_spec(
     for clause in clauses:
         ent = _parse_entity_clause(clause)
         ent["json_schema"] = build_json_schema(ent)
-        ent["crud_routes"] = build_crud_routes(ent["slug"], requires_auth=requires_auth)
+        ent["crud_routes"] = build_crud_routes(
+            ent["slug"], requires_auth=requires_auth, fields=ent["fields"]
+        )
         entities.append(ent)
+
+    if schema_format == "flat":
+        if len(entities) == 1:
+            flat_out: dict[str, Any] = build_flat_schema(entities[0])
+        else:
+            flat_out = {ent["slug"]: build_flat_schema(ent) for ent in entities}
+        valid, errors = validate_flat_schema(flat_out)
+        return {
+            "mode": "schema",
+            "format": "flat",
+            "source": "deterministic",
+            "input": text,
+            "schema": flat_out,
+            "validation": {"valid": valid, "errors": errors},
+        }
 
     if schema_format == "json-schema":
         if len(entities) == 1:
@@ -762,6 +1027,9 @@ class LLMAdapter:
 
             if target == "seasons":
                 valid, errors = validate_seasons_spec(candidate)
+            elif base_spec.get("format") == "flat":
+                to_check = candidate.get("schema", candidate)
+                valid, errors = validate_flat_schema(to_check)
             else:
                 to_check = candidate.get("schema", candidate) if base_spec.get("format") == "json-schema" else candidate
                 valid, errors = validate_schema_spec(to_check)

@@ -502,7 +502,7 @@ def main(argv=None) -> int:
                         help="translate without writing memory")
     parser.add_argument("--schema", action="store_true",
                         help="schema mode: plain English to validated API or JSON Schema")
-    parser.add_argument("--schema-format", choices=("api", "json-schema"), default="api",
+    parser.add_argument("--schema-format", choices=("api", "json-schema", "flat"), default="api",
                         help="output format for schema mode (default: api)")
     parser.add_argument("--target", choices=("prompt", "schema", "seasons"), default="prompt",
                         help="output target: prompt, schema, or seasons (NouGenSeasons theme pack)")

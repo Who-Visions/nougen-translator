@@ -6,8 +6,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from schema_mode import (
     _HOLIDAYS,
     LLMAdapter,
+    build_filter_spec,
     generate_schema_spec,
     generate_seasons_spec,
+    validate_flat_schema,
     validate_schema_spec,
     validate_seasons_spec,
 )
@@ -177,5 +179,90 @@ with redirect_stdout(buf2):
 cli_seasons = json.loads(buf2.getvalue())
 check("cli --target seasons works", rc2 == 0 and cli_seasons["holiday"]["id"] == "halloween" and cli_seasons["validation"]["valid"] is True)
 check("cli schema+seasons saved to memory", len(ShardMemory(mem_path)) == 2)
+
+# --- (1) Query filter operators in crud_routes + build_filter_spec ---
+list_route = [r for r in ent["crud_routes"] if r["operation"] == "list"][0]
+qparams = list_route["query_params"]
+check("crud_routes exposes string filter ops",
+      all(p in qparams for p in ("name", "name_contains", "name_startsWith", "name_endsWith"))
+      and "name_gt" not in qparams)
+check("crud_routes exposes number filter ops",
+      all(p in qparams for p in ("price", "price_gt", "price_lt", "price_gte", "price_lte"))
+      and "price_contains" not in qparams)
+check("crud_routes exposes boolean exact only",
+      "stock-status" in qparams and "stock-status_gt" not in qparams and "stock-status_contains" not in qparams)
+
+filt = build_filter_spec(
+    "?page=2&limit=20&id=99&price_gt=10&price_lte=50&stock-status=true&name_contains=phone&unknown_gt=5&price_contains=10&name_gt=5&price_lt=abc",
+    ent,
+)
+check("filter numeric range combined", filt.get("price") == {"gt": 10, "lte": 50})
+check("filter boolean parsed", filt.get("stock-status") is True)
+check("filter string contains insensitive", filt.get("name") == {"contains": "phone", "mode": "insensitive"})
+check("filter drops unknown, pagination, and mismatched ops",
+      set(filt.keys()) == {"price", "stock-status", "name"})
+
+filt_str_ops = build_filter_spec(
+    {"name_startsWith": "Pro", "description_endsWith": "edition", "age_gte": "21", "age_lt": "12.5", "preferences_contains": "dark"},
+    js["schema"],
+)
+check("filter json-schema string+integer ops",
+      filt_str_ops == {
+          "name": {"startsWith": "Pro", "mode": "insensitive"},
+          "age": {"gte": 21},
+      })
+
+# --- (2) --schema-format flat (Claudecode1 {field: type} shape) ---
+flat = generate_schema_spec(
+    "Store products with name, price, description, in-stock, stock count, and tags",
+    schema_format="flat",
+)
+check("flat schema valid", flat["validation"]["valid"] is True and flat["format"] == "flat")
+check("flat schema Claudecode1 shape",
+      flat["schema"] == {
+          "name": "string",
+          "price": "number",
+          "description": "string",
+          "in-stock": "boolean",
+          "stock-count": "number",
+          "tags": "array",
+      })
+check("filter works on flat schema",
+      build_filter_spec("price_gte=19.99&in-stock=false&name_endsWith=Max", flat)
+      == {"price": {"gte": 19.99}, "in-stock": False, "name": {"endsWith": "Max", "mode": "insensitive"}})
+
+flat_bad_ok, flat_bad_errs = validate_flat_schema({"Bad Key": "integer", "ok-key": "bogus"})
+check("flat validator rejects bad keys and types", not flat_bad_ok and len(flat_bad_errs) >= 3)
+
+buf3 = io.StringIO()
+with redirect_stdout(buf3):
+    rc3 = main(["--memory", str(mem_path), "--schema", "--schema-format", "flat", "--no-remember",
+                "Store products with user name, price, and is active"])
+cli_flat = json.loads(buf3.getvalue())
+check("cli --schema-format flat works",
+      rc3 == 0 and cli_flat["format"] == "flat"
+      and cli_flat["schema"] == {"user-name": "string", "price": "number", "is-active": "boolean"})
+
+# --- (3) Required rules: identity-like or explicit required/must only ---
+check("non-identity fields optional by default",
+      ent["required"] == ["name"]
+      and fields_by_name["price"]["required"] is False
+      and fields_by_name["stock-status"]["required"] is False)
+
+req_spec = generate_schema_spec(
+    "Orders with order id, optional title, required price, email must be provided, notes, and quantity (required)"
+)
+req_ent = req_spec["entities"][0]
+req_fields = {f["name"]: f for f in req_ent["fields"]}
+check("identity and explicit required/must respected",
+      set(req_ent["required"]) == {"order-id", "price", "email", "quantity"}
+      and req_fields["title"]["required"] is False
+      and req_fields["notes"]["required"] is False)
+
+where_req = generate_schema_spec("Products with name, price, and description where price is required")
+check("where-clause required applied", set(where_req["entities"][0]["required"]) == {"name", "price"})
+
+default_ent = generate_schema_spec("Store widgets")["entities"][0]
+check("default fallback only requires identity field", default_ent["required"] == ["name"])
 
 print(f"{len(PASS)}/{len(PASS)} pass")
