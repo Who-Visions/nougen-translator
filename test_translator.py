@@ -173,6 +173,28 @@ with redirect_stdout(buf):
 cli_schema = json.loads(buf.getvalue())
 check("cli --schema works", rc1 == 0 and cli_schema["validation"]["valid"] is True and cli_schema["entities"][0]["slug"] == "tasks")
 
+# Newlines, including CRLF from text files, must survive CLI entity splitting.
+with tempfile.TemporaryDirectory() as tmp:
+    prompt_file = Path(tmp) / "schema.txt"
+    prompt_file.write_bytes(b"Products with name, price\r\nOrders with total, status\r\n")
+    with redirect_stdout(io.StringIO()) as output:
+        multiline_rc = main(["--schema", "--no-remember", "--file", str(prompt_file)])
+    multiline_schema = json.loads(output.getvalue())
+check(
+    "cli --schema keeps newline-delimited entities and CRUD routes",
+    multiline_rc == 0
+    and multiline_schema["validation"]["valid"]
+    and [entity["slug"] for entity in multiline_schema["entities"]] == ["products", "orders"]
+    and [
+        {route["path"] for route in entity["crud_routes"]}
+        for entity in multiline_schema["entities"]
+    ] == [
+        {"/api/products", "/api/products/{id}"},
+        {"/api/orders", "/api/orders/{id}"},
+    ],
+)
+
+
 buf2 = io.StringIO()
 with redirect_stdout(buf2):
     rc2 = main(["--memory", str(mem_path), "--target", "seasons", "Halloween theme"])
