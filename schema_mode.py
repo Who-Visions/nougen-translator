@@ -44,7 +44,7 @@ _HOLIDAYS: dict[str, dict[str, Any]] = {
         "tokens": {
             "--season-bg": "#0f1f18",
             "--season-fg": "#f7f3e8",
-            "--season-accent": "#c83e37",
+            "--season-accent": "#f0645a",
             "--season-surface": "#172d23",
             "--season-border": "#d4af37",
             "--season-radius": "12px",
@@ -78,7 +78,7 @@ _HOLIDAYS: dict[str, dict[str, Any]] = {
         "tokens": {
             "--season-bg": "#0d2417",
             "--season-fg": "#f4faf5",
-            "--season-accent": "#22a85b",
+            "--season-accent": "#28b665",
             "--season-surface": "#153624",
             "--season-border": "#d4af37",
             "--season-radius": "12px",
@@ -95,7 +95,7 @@ _HOLIDAYS: dict[str, dict[str, Any]] = {
         "tokens": {
             "--season-bg": "#211018",
             "--season-fg": "#fff5f7",
-            "--season-accent": "#e63963",
+            "--season-accent": "#f45d82",
             "--season-surface": "#311824",
             "--season-border": "#f29cb0",
             "--season-radius": "14px",
@@ -129,7 +129,7 @@ _HOLIDAYS: dict[str, dict[str, Any]] = {
         "tokens": {
             "--season-bg": "#101b33",
             "--season-fg": "#f7f9fc",
-            "--season-accent": "#d62839",
+            "--season-accent": "#f66875",
             "--season-surface": "#1a2a4d",
             "--season-border": "#e5e9f0",
             "--season-radius": "10px",

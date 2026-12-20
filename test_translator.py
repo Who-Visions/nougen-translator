@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from schema_mode import (
+    _HOLIDAYS,
     LLMAdapter,
     generate_schema_spec,
     generate_seasons_spec,
@@ -110,6 +111,22 @@ check("seasons css tokens", all(k.startswith("--") for k in xmas["tokens"]) and 
 check("seasons pack path", xmas["pack_path"] == "themes/christmas/2026/pack.json")
 bad_s_ok, _ = validate_seasons_spec({"holiday": {"id": "Bad", "rule": {"kind": "nope"}}, "window": {"lead_days": -1, "tail_days": 0}, "tokens": {"bg": "#000"}})
 check("seasons validator rejects invalid", not bad_s_ok)
+
+def _wcag_contrast(hex_a, hex_b):
+    def _lum(color):
+        h = color.lstrip("#")
+        channels = [int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    l1, l2 = _lum(hex_a), _lum(hex_b)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+for _hid, _entry in _HOLIDAYS.items():
+    _t = _entry["tokens"]
+    for _fg_key in ("--season-fg", "--season-accent"):
+        for _bg_key in ("--season-bg", "--season-surface"):
+            _ratio = _wcag_contrast(_t[_fg_key], _t[_bg_key])
+            check(f"seasons wcag aa {_hid} {_fg_key} on {_bg_key} ({_ratio:.2f}:1)", _ratio >= 4.5)
 
 # --- Optional LLM adapter: discover -> probe -> generate, no hardcoded models ---
 calls = []
