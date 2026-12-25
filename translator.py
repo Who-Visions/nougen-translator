@@ -411,7 +411,7 @@ def render_compact(result: dict, width: int = 44) -> str:
         add(D, line)
         if gate["agents_asked"] > 1:
             add(D, f'swarm_guard({gate["agents_asked"]}, cap=None) '
-                   f'approved={gate["swarm"]["approved"]} — {gate['swarm']['reason'].split(';')[0]}')
+                   f'approved={gate["swarm"]["approved"]} — {gate["swarm"]["reason"].split(";")[0]}')
 
     for move, nums in result.get("build_numbers", {}).items():
         if move == "dodge_roll":
