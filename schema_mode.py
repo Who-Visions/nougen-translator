@@ -671,7 +671,8 @@ def generate_schema_spec(
     """Deterministically translate plain English into a validated API or JSON Schema."""
     text = " ".join(raw.split())
     requires_auth = bool(_AUTH_RE.search(text))
-    clauses = [c.strip() for c in re.split(r"[;\n]+", text) if c.strip()]
+    # Split before collapsing whitespace so line breaks remain entity delimiters.
+    clauses = [" ".join(c.split()) for c in re.split(r"[;\r\n]+", raw) if c.strip()]
     entities: list[dict[str, Any]] = []
     for clause in clauses:
         ent = _parse_entity_clause(clause)
